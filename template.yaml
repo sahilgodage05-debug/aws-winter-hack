@@ -1,0 +1,135 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Fog-Resilient Multi-Leg Train Connection Risk & Alert System
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email address to subscribe to the SNS connection risk alert topic.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        TRIPS_TABLE_NAME: !Ref TripsTable
+        TRAIN_STATUS_TABLE_NAME: !Ref TrainStatusTable
+        BACKUP_TRAINS_TABLE_NAME: !Ref BackupTrainsTable
+        ALERT_SNS_TOPIC_ARN: !Ref ConnectionAlertTopic
+
+Resources:
+  TripsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: FogRail-ActiveTrips
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: trip_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: trip_id
+          KeyType: HASH
+
+  TrainStatusTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: FogRail-TrainStatusLogs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: train_number
+          AttributeType: S
+      KeySchema:
+        - AttributeName: train_number
+          KeyType: HASH
+
+  BackupTrainsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: FogRail-BackupTrains
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: train_number
+          AttributeType: S
+      KeySchema:
+        - AttributeName: train_number
+          KeyType: HASH
+
+  ConnectionAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: FogRail-ConnectionAlerts
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref ConnectionAlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  HealthCheckFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: backend.lambda_handlers.scheduled_health_check_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TripsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref TrainStatusTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref BackupTrainsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt ConnectionAlertTopic.TopicName
+      Events:
+        FiveMinuteSchedule:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+            Name: FogRail-5MinHealthCheck
+            Description: Periodic EventBridge check for multi-leg train connections during winter fog
+            Enabled: true
+        ManualCheckApi:
+          Type: Api
+          Properties:
+            Path: /check
+            Method: post
+
+  SimulateFogFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .
+      Handler: backend.lambda_handlers.simulate_fog_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TripsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TrainStatusTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref BackupTrainsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt ConnectionAlertTopic.TopicName
+      Events:
+        SimulateFogApi:
+          Type: Api
+          Properties:
+            Path: /simulate-fog
+            Method: post
+
+Outputs:
+  TripsTableName:
+    Value: !Ref TripsTable
+  TrainStatusTableName:
+    Value: !Ref TrainStatusTable
+  BackupTrainsTableName:
+    Value: !Ref BackupTrainsTable
+  ConnectionAlertTopicArn:
+    Value: !Ref ConnectionAlertTopic
+  ApiEndpoint:
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/"
